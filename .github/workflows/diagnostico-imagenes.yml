@@ -1,0 +1,52 @@
+name: Diagnóstico de imágenes del archivo
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/diagnostico-imagenes.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Comprobar fuentes y localizar vistas oficiales
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures as cf, json, re, urllib.request, urllib.parse, html
+          from pathlib import Path
+          from html.parser import HTMLParser
+          data=json.loads(re.search(r'<script id="data" type="application/json">([\s\S]*?)</script>',Path('index.html').read_text()).group(1))
+          def get(url,limit=2000000):
+              req=urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0 (compatible; ArchiveLinkCheck/1.0)','Accept':'*/*'})
+              with urllib.request.urlopen(req,timeout=12) as res:
+                  return res.headers.get_content_type(),res.read(limit),res.geturl()
+          def check(r):
+              if not r['image']: return (r['id'],'SIN URL')
+              try:
+                  mime,b,u=get(r['image'],65536)
+                  return (r['id'],mime+' '+str(len(b))+' '+u)
+              except Exception as e: return (r['id'],str(e))
+          with cf.ThreadPoolExecutor(max_workers=10) as ex:
+              for id,result in ex.map(check,data): print(f'IMAGEN {id:02d}: {result}',flush=True)
+          class Parser(HTMLParser):
+              def __init__(self): super().__init__(); self.items=[]
+              def handle_starttag(self,tag,attrs): self.items.append((tag,dict(attrs)))
+          for r in data:
+              if r['id'] not in (2,14): continue
+              try:
+                  mime,b,u=get(r['url']); page=b.decode('utf-8','replace'); p=Parser(); p.feed(page)
+                  print('FICHA',r['id'],u,flush=True)
+                  for tag,a in p.items:
+                      if tag=='meta' and ('image' in a.get('property','').lower() or 'image' in a.get('name','').lower()):
+                          print('META',json.dumps(a,ensure_ascii=False),flush=True)
+                      if tag=='img':
+                          print('IMG',json.dumps({k:v for k,v in a.items() if k in ('src','srcset','data-src','alt')},ensure_ascii=False)[:1200],flush=True)
+                      if tag in ('a','link') and ('manifest' in a.get('href','').lower() or 'iiif' in a.get('href','').lower()):
+                          print('IIIF',urllib.parse.urljoin(u,a['href']),flush=True)
+                  for match in re.findall(r'https?[^"\s<>]+(?:manifest|ids\.si\.edu)[^"\s<>]*',page,re.I)[:20]: print('ENLACE',html.unescape(match)[:500],flush=True)
+              except Exception as e: print('FICHA ERROR',r['id'],str(e),flush=True)
+          PY
