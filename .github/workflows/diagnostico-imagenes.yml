@@ -1,52 +1,81 @@
-name: Diagnóstico de imágenes del archivo
+name: Recuperación de vistas previas
 on:
   workflow_dispatch:
   push:
     paths:
       - '.github/workflows/diagnostico-imagenes.yml'
 permissions:
-  contents: read
+  contents: write
 jobs:
   audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 7
     steps:
       - uses: actions/checkout@v4
-      - name: Comprobar fuentes y localizar vistas oficiales
+        with:
+          ref: main
+      - name: Preparar imágenes de referencia
         shell: bash
         run: |
+          python3 -m pip install --quiet Pillow
           python3 - <<'PY'
-          import concurrent.futures as cf, json, re, urllib.request, urllib.parse, html
+          import concurrent.futures as cf, json, re, urllib.request, urllib.parse, io, html
           from pathlib import Path
           from html.parser import HTMLParser
+          from PIL import Image, ImageOps
           data=json.loads(re.search(r'<script id="data" type="application/json">([\s\S]*?)</script>',Path('index.html').read_text()).group(1))
-          def get(url,limit=2000000):
-              req=urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0 (compatible; ArchiveLinkCheck/1.0)','Accept':'*/*'})
-              with urllib.request.urlopen(req,timeout=12) as res:
-                  return res.headers.get_content_type(),res.read(limit),res.geturl()
-          def check(r):
-              if not r['image']: return (r['id'],'SIN URL')
+          folder=Path('previews')
+          folder.mkdir(exist_ok=True)
+          def get(url,limit=25000000):
+              req=urllib.request.Request(url,headers={'User-Agent':'ArchivoGrafico/1.0 (educational catalogue; reference thumbnails)','Accept':'*/*'})
+              with urllib.request.urlopen(req,timeout=18) as res:
+                  return res.headers.get_content_type(),res.read(limit+1),res.geturl()
+          def preview(r):
+              if not r.get('image'): return str(r['id']),None,'SIN URL'
+              # The Smithsonian explicitly restricts reuse for its archival material.
+              # Link to its original viewer instead of copying these works.
+              if r['id'] in (14,27): return str(r['id']),None,'SOLO ENLACE ORIGINAL'
               try:
-                  mime,b,u=get(r['image'],65536)
-                  return (r['id'],mime+' '+str(len(b))+' '+u)
-              except Exception as e: return (r['id'],str(e))
-          with cf.ThreadPoolExecutor(max_workers=10) as ex:
-              for id,result in ex.map(check,data): print(f'IMAGEN {id:02d}: {result}',flush=True)
+                  mime,b,u=get(r['image'])
+                  if not mime.startswith('image/') or len(b)>25000000: raise ValueError('No es una imagen válida')
+                  im=ImageOps.exif_transpose(Image.open(io.BytesIO(b)))
+                  im.thumbnail((560,560),Image.Resampling.LANCZOS)
+                  if im.mode in ('RGBA','LA') or 'transparency' in im.info:
+                      rgba=im.convert('RGBA'); base=Image.new('RGB',rgba.size,'white'); base.paste(rgba,mask=rgba.getchannel('A')); im=base
+                  else: im=im.convert('RGB')
+                  name=f"{r['id']:02d}.jpg"
+                  im.save(folder/name,'JPEG',quality=85,optimize=True)
+                  return str(r['id']),{'file':'previews/'+name,'source':r['image'],'width':im.width,'height':im.height},'OK'
+              except Exception as e: return str(r['id']),None,str(e)
+          manifest={}
+          with cf.ThreadPoolExecutor(max_workers=5) as ex:
+              for id,rec,msg in ex.map(preview,data):
+                  print('MINIATURA',id,msg,flush=True)
+                  if rec: manifest[id]=rec
+          (folder/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n')
+          print('TOTAL MINIATURAS',len(manifest),flush=True)
           class Parser(HTMLParser):
               def __init__(self): super().__init__(); self.items=[]
               def handle_starttag(self,tag,attrs): self.items.append((tag,dict(attrs)))
-          for r in data:
-              if r['id'] not in (2,14): continue
+          candidates=[(6,data[5]['url']),(14,data[13]['url']),(14,'https://www.aaa.si.edu/collections/items/detail/architecture-seven-architects-exhibition-poster-16712'),(14,'https://collections.si.edu/search/detail/edanmdm:AAADCD_item_16712')]
+          for id,url in candidates:
               try:
-                  mime,b,u=get(r['url']); page=b.decode('utf-8','replace'); p=Parser(); p.feed(page)
-                  print('FICHA',r['id'],u,flush=True)
+                  mime,b,u=get(url,4000000); page=b.decode('utf-8','replace'); p=Parser(); p.feed(page)
+                  print('FICHA',id,u,flush=True)
                   for tag,a in p.items:
-                      if tag=='meta' and ('image' in a.get('property','').lower() or 'image' in a.get('name','').lower()):
-                          print('META',json.dumps(a,ensure_ascii=False),flush=True)
-                      if tag=='img':
-                          print('IMG',json.dumps({k:v for k,v in a.items() if k in ('src','srcset','data-src','alt')},ensure_ascii=False)[:1200],flush=True)
-                      if tag in ('a','link') and ('manifest' in a.get('href','').lower() or 'iiif' in a.get('href','').lower()):
-                          print('IIIF',urllib.parse.urljoin(u,a['href']),flush=True)
-                  for match in re.findall(r'https?[^"\s<>]+(?:manifest|ids\.si\.edu)[^"\s<>]*',page,re.I)[:20]: print('ENLACE',html.unescape(match)[:500],flush=True)
-              except Exception as e: print('FICHA ERROR',r['id'],str(e),flush=True)
+                      if tag=='meta' and ('image' in a.get('property','').lower() or 'image' in a.get('name','').lower()): print('META',json.dumps(a,ensure_ascii=False),flush=True)
+                      if tag=='img' and ('superstudio' in str(a).lower() or 'architect' in str(a).lower() or 'iiif' in str(a).lower() or 'ids.si.edu' in str(a).lower()): print('IMG',json.dumps(a,ensure_ascii=False)[:1800],flush=True)
+                      if tag in ('a','link') and ('manifest' in a.get('href','').lower() or 'iiif' in a.get('href','').lower()): print('IIIF',urllib.parse.urljoin(u,a['href']),flush=True)
+                  for match in re.findall(r'https?[^"\s<>]+(?:manifest|ids\.si\.edu)[^"\s<>]*',page,re.I)[:30]: print('ENLACE',html.unescape(match)[:500],flush=True)
+              except Exception as e: print('FICHA ERROR',id,str(e),flush=True)
           PY
+      - name: Guardar miniaturas de referencia
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add previews
+          if ! git diff --cached --quiet; then
+            git commit -m "Guardar vistas previas reducidas con fuentes"
+            git push origin HEAD:main
+          fi
